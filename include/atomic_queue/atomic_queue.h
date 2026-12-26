@@ -398,8 +398,11 @@ protected:
     using Counter = typename details::CounterType<Derived>::type;
 
     // Put these on different cache lines to avoid false sharing between readers and writers.
+    // Cache the remote counter in each line's existing padding for SPSC try_push/try_pop.
     alignas(CACHE_LINE_SIZE) std::atomic<Counter> end_{}; // One past the latest queue element to push into.
+    Counter cached_beg_{};
     alignas(CACHE_LINE_SIZE) std::atomic<Counter> beg_{}; // The oldest queue element to pop from.
+    Counter cached_end_{};
 
     // The special member functions are not thread-safe.
 
@@ -409,14 +412,20 @@ protected:
 
     AtomicQueueCommon(AtomicQueueCommon const& b) noexcept
         : end_(b.end_.load(X))
+        , cached_beg_(b.beg_.load(X))
         , beg_(b.beg_.load(X))
+        , cached_end_(b.end_.load(X))
     {
         assert(is_suitably_aligned(&downcast())); // Storage must be suitably aligned for the derived Queue object.
     }
 
     AtomicQueueCommon& operator=(AtomicQueueCommon const& b) noexcept {
-        details::copy_relaxed(end_, b.end_);
-        details::copy_relaxed(beg_, b.beg_);
+        auto const end = b.end_.load(X);
+        auto const beg = b.beg_.load(X);
+        end_.store(end, X);
+        cached_beg_ = beg;
+        beg_.store(beg, X);
+        cached_end_ = end;
         return *this;
     }
 
@@ -424,6 +433,10 @@ protected:
     void swap(AtomicQueueCommon& b) noexcept {
         details::swap_relaxed(end_, b.end_);
         details::swap_relaxed(beg_, b.beg_);
+        cached_beg_ = beg_.load(X);
+        cached_end_ = end_.load(X);
+        b.cached_beg_ = b.beg_.load(X);
+        b.cached_end_ = b.end_.load(X);
     }
 
     template<class T>
@@ -532,8 +545,12 @@ public:
     ATOMIC_QUEUE_INLINE bool try_push(T&& element) noexcept {
         auto end = end_.load(X);
         if(Derived::spsc_) {
-            if(ATOMIC_QUEUE_UNLIKELY(as_signed(end - beg_.load(X)) >= as_signed(capacity())))
-                return false;
+            auto const cap = as_signed(capacity());
+            if(ATOMIC_QUEUE_UNLIKELY(as_signed(end - cached_beg_) >= cap)) {
+                cached_beg_ = beg_.load(X);
+                if(ATOMIC_QUEUE_UNLIKELY(as_signed(end - cached_beg_) >= cap))
+                    return false;
+            }
             end_.store(end + 1, X);
         }
         else {
@@ -552,8 +569,11 @@ public:
     ATOMIC_QUEUE_INLINE bool try_pop(T& element) noexcept {
         auto beg = beg_.load(X);
         if(Derived::spsc_) {
-            if(ATOMIC_QUEUE_UNLIKELY(as_signed(end_.load(X) - beg) <= 0))
-                return false;
+            if(ATOMIC_QUEUE_UNLIKELY(as_signed(cached_end_ - beg) <= 0)) {
+                cached_end_ = end_.load(X);
+                if(ATOMIC_QUEUE_UNLIKELY(as_signed(cached_end_ - beg) <= 0))
+                    return false;
+            }
             beg_.store(beg + 1, X);
         }
         else {
