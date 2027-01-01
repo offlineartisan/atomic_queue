@@ -754,8 +754,7 @@ public:
 
     AtomicQueue() noexcept {
         details::assert_lock_free(NIL); // Queue element type T is not atomic. Use AtomicQueue2/AtomicQueueB2 for such element types.
-        for(auto p = elements_, q = elements_ + capacity_; p != q; ++p)
-            p->store(NIL, X);
+        std::uninitialized_fill_n(elements_, capacity_, NIL);
     }
 
     AtomicQueue(AtomicQueue const&) = delete;
